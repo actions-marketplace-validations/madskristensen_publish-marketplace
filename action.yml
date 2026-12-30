@@ -14,7 +14,11 @@ inputs:
     required: true
   personal-access-code:
     description: "Personal Access Token with Marketplace (Acquire + Manage) permission"
-    required: true
+    required: false
+  oidc:
+    description: "Use GitHub OIDC trusted publishing; requires job permission id-token: write"
+    required: false
+    default: "false"
 
 runs:
   using: "composite"
@@ -25,6 +29,7 @@ runs:
         VSIX_FILE: ${{ inputs.extension-file }}
         MANIFEST_FILE: ${{ inputs.publish-manifest-file }}
         TOKEN: ${{ inputs.personal-access-code }}
+        USE_OIDC: ${{ inputs.oidc }}
       run: |
         $ErrorActionPreference = 'Stop'
 
@@ -43,14 +48,28 @@ runs:
           exit 1
         }
 
+        # Validate that either a PAT or OIDC is provided
+        $useOidc = ($env:USE_OIDC -eq 'true')
+        if (-not $env:TOKEN -and -not $useOidc) {
+          Write-Host "::error::Either personal-access-code or oidc must be provided"
+          exit 1
+        }
+        if ($env:TOKEN -and $useOidc) {
+          Write-Host "::error::Cannot use both personal-access-code and oidc. Use one or the other."
+          exit 1
+        }
+        if ($useOidc -and (-not $env:ACTIONS_ID_TOKEN_REQUEST_URL -or -not $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN)) {
+          Write-Host "::error::OIDC requires GitHub Actions with permissions: id-token: write on the publishing job."
+          exit 1
+        }
+
         $vsixFull = (Resolve-Path -LiteralPath $env:VSIX_FILE).Path
         $manifestFull = (Resolve-Path -LiteralPath $env:MANIFEST_FILE).Path
 
-        # Always grab the latest Microsoft.VSSDK.BuildTools from NuGet. This
-        # keeps VsixPublisher.exe current with whatever Marketplace expects;
-        # callers who need reproducibility should pin this action via a SHA.
-        Write-Host "::group::Download VsixPublisher.exe (latest Microsoft.VSSDK.BuildTools)"
-        $nugetUrl = "https://www.nuget.org/api/v2/package/Microsoft.VSSDK.BuildTools"
+        # 18.13.1091 fails Marketplace uploads with VS30063; see issue #4.
+        $buildToolsVersion = '18.12.1606'
+        Write-Host "::group::Download VsixPublisher.exe (Microsoft.VSSDK.BuildTools $buildToolsVersion)"
+        $nugetUrl = "https://www.nuget.org/api/v2/package/Microsoft.VSSDK.BuildTools/$buildToolsVersion"
         $zip = Join-Path $env:RUNNER_TEMP "vssdk.zip"
         $toolDir = Join-Path $env:RUNNER_TEMP "vssdk"
         try {
@@ -70,6 +89,36 @@ runs:
           Write-Host "::error::VsixPublisher.exe not found in Microsoft.VSSDK.BuildTools package"
           exit 1
         }
+        # BuildTools can bundle a newer MSAL than the publisher references.
+        $msalPath = Join-Path (Split-Path $vsixPublisher -Parent) 'lib\Microsoft.Identity.Client.dll'
+        if (Test-Path -LiteralPath $msalPath) {
+          $msalVersion = [System.Reflection.AssemblyName]::GetAssemblyName($msalPath).Version.ToString()
+          $configPath = "$vsixPublisher.config"
+          $config = [xml](Get-Content -LiteralPath $configPath -Raw)
+          $namespace = 'urn:schemas-microsoft-com:asm.v1'
+          $namespaces = [System.Xml.XmlNamespaceManager]::new($config.NameTable)
+          $namespaces.AddNamespace('asm', $namespace)
+          $binding = $config.SelectSingleNode('/configuration/runtime/asm:assemblyBinding', $namespaces)
+          $dependency = $config.SelectSingleNode("/configuration/runtime/asm:assemblyBinding/asm:dependentAssembly[asm:assemblyIdentity/@name='Microsoft.Identity.Client']", $namespaces)
+          if (-not $dependency) {
+            $dependency = $config.CreateElement('dependentAssembly', $namespace)
+            $identity = $config.CreateElement('assemblyIdentity', $namespace)
+            $identity.SetAttribute('name', 'Microsoft.Identity.Client')
+            $identity.SetAttribute('publicKeyToken', '0a613f4dd989e8ae')
+            $identity.SetAttribute('culture', 'neutral')
+            [void]$dependency.AppendChild($identity)
+            [void]$binding.AppendChild($dependency)
+          }
+          $redirect = $dependency.SelectSingleNode('asm:bindingRedirect', $namespaces)
+          if (-not $redirect) {
+            $redirect = $config.CreateElement('bindingRedirect', $namespace)
+            [void]$dependency.AppendChild($redirect)
+          }
+          $redirect.SetAttribute('oldVersion', "0.0.0.0-$msalVersion")
+          $redirect.SetAttribute('newVersion', $msalVersion)
+          $config.Save($configPath)
+          Write-Host "Configured Microsoft.Identity.Client binding redirect to $msalVersion"
+        }
 
         # Resolve the Marketplace itemName from publishManifest.json. The
         # publisher ID and the extension's internal name are what compose
@@ -86,6 +135,10 @@ runs:
           $publisher = $manifestJson.publisher
           if ($manifestJson.identity) { $internalName = $manifestJson.identity.internalName }
         } catch {
+          if ($useOidc) {
+            Write-Host "::error::Could not parse publishManifest.json for trusted publishing."
+            exit 1
+          }
           Write-Host "::warning::Could not parse publishManifest.json: $($_.Exception.Message)"
         }
 
@@ -111,11 +164,59 @@ runs:
           Write-Host "::warning::Could not parse extension.vsixmanifest from VSIX: $($_.Exception.Message)"
         }
 
+        $publishToken = $env:TOKEN
+        if ($useOidc) {
+          if ($publisher -isnot [string] -or [string]::IsNullOrWhiteSpace($publisher)) {
+            Write-Host "::error::Trusted publishing requires a publisher identifier in publishManifest.json."
+            exit 1
+          }
+
+          try {
+            $oidcUri = [System.UriBuilder]::new($env:ACTIONS_ID_TOKEN_REQUEST_URL)
+            $query = @($oidcUri.Query.TrimStart('?') -split '&' | Where-Object { $_ -and $_ -notmatch '^audience=' })
+            $oidcUri.Query = ($query + 'audience=marketplace.visualstudio.com') -join '&'
+            $oidc = Invoke-RestMethod -Method Get -Uri $oidcUri.Uri.AbsoluteUri -Headers @{
+              Authorization = "Bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+              Accept = 'application/json'
+            }
+          } catch {
+            Write-Host "::error::Failed to request a GitHub OIDC token. Verify id-token: write permission."
+            exit 1
+          }
+          if ($oidc.value -isnot [string] -or [string]::IsNullOrWhiteSpace($oidc.value)) {
+            Write-Host "::error::GitHub OIDC token request returned no valid token."
+            exit 1
+          }
+          Write-Host "::add-mask::$($oidc.value)"
+
+          # VsixPublisher's native -oidc exchange omits the required API version.
+          try {
+            $exchange = Invoke-RestMethod -Method Post -Uri 'https://marketplace.visualstudio.com/_apis/gallery/token?api-version=7.2-preview.1' -Headers @{
+              Authorization = "FederatedToken $($oidc.value)"
+              Accept = 'application/json'
+              'X-Market-CI-Provider' = 'github-actions'
+            } -ContentType 'application/json' -Body (@{ publisherName = $publisher } | ConvertTo-Json -Compress)
+          } catch {
+            Write-Host "::error::Marketplace OIDC token exchange failed. Verify the trusted publishing policy and publisher identifier."
+            exit 1
+          }
+          if ($exchange.credential -isnot [string] -or [string]::IsNullOrWhiteSpace($exchange.credential)) {
+            Write-Host "::error::Marketplace OIDC token exchange returned no valid credential."
+            exit 1
+          }
+          $publishToken = $exchange.credential
+          Write-Host "::add-mask::$publishToken"
+        }
+
         Write-Host "::group::VsixPublisher publish"
-        & $vsixPublisher publish `
-          -payload $vsixFull `
-          -publishManifest $manifestFull `
-          -personalAccessToken $env:TOKEN
+        $publishArgs = @(
+          "publish",
+          "-payload", $vsixFull,
+          "-publishManifest", $manifestFull,
+          "-personalAccessToken", $publishToken
+        )
+
+        & $vsixPublisher $publishArgs
         $publishExit = $LASTEXITCODE
         Write-Host "::endgroup::"
 
